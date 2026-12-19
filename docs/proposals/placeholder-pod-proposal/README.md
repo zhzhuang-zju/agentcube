@@ -1,18 +1,20 @@
 ---
-title: Placeholder Pod Resource Pool API and Behavior
+title: Placeholder Pod Resource Pool for VM-Based Sandboxes
 authors:
   - "@zhzhuang-zju"
 reviewers:
-  - TBD
+  - @acsoto
+  - @pierre-gong
+  - @VanderChen
 approvers:
   - TBD
 creation-date: 2026-12-11
-last-updated: 2026-12-17
+last-updated: 2026-12-19
 status: draft
-tracking-issue: ""
+tracking-issue: "https://github.com/volcano-sh/agentcube/issues/430"
 ---
 
-# Placeholder Pod Resource Pool API and Behavior
+# Placeholder Pod Resource Pool for VM-Based Sandboxes
 
 ## Summary
 
@@ -330,7 +332,7 @@ If the controller restarts mid-flight, the next reconcile inspects `status.pendi
 
 - **Watch filtering:** The controller watches `corev1.Node` with a predicate that ignores routine kubelet heartbeats (passing only create/delete or updates to labels, `unschedulable`, `Ready`, `deletionTimestamp`, or `allocatable`), and a map function that skips nodes that neither match `spec.nodeSelector` nor own an existing `SandboxNode` / `pendingAllocation` (failing open on transient `Get` errors).
 - **Reclamation:** Before allocating to new candidates, the controller scans existing `SandboxNode`s. If a `SandboxNode`'s physical `Node` is `NotFound`, terminating, UID-mismatched, or no longer matches `spec.nodeSelector`, the controller deletes the stale `SandboxNode`.
-- **Finalizer safety:** Budget is only deducted from `SandboxPool.status.allocatedResources` once the `SandboxNode` has no remaining finalizers (i.e., is actually gone). This guarantees that when Day 2 adds sandbox-cleanup finalizers on `SandboxNode`, resources backing still-running sandboxes are never prematurely reclaimed.
+- **Finalizer safety:** Budget is only deducted from `SandboxPool.status.allocatedResources` once the `SandboxNode` has no remaining finalizers (i.e., is actually gone). This guarantees that sandbox-cleanup finalizers on `SandboxNode`, resources backing still-running sandboxes are never prematurely reclaimed.
 
 ### Node Agent Behavior (`sandbox-manager`)
 
@@ -352,64 +354,19 @@ Each `SandboxNode` has at most one local Placeholder Static Pod with the followi
   - Sets `priorityClassName: system-node-critical` (kubelet locally recognizes built-in system critical classes and assigns `oom_score_adj: -997`, while the API server's `Priority` admission plugin resolves `priority: 2000001000` on the Mirror Pod to prevent scheduler preemption).
   - Intentionally does **not** set `resources.limits` (`requests == limits` would promote the Pod to `Guaranteed` QoS and cause kubelet's static `CPUManager`/`MemoryManager` to pin physical CPU cores or NUMA memory exclusively to the idle placeholder container).
 - **Eviction immunity:** Kubelet's node-pressure eviction skips Static Pods directly.
-- **Runtime options:** Supports either the default runtime with a small `pause` image (zero node-runtime intrusion, default) or an optional dedicated accounting-only containerd shim via `--placeholder-runtime-class` (eliminates workload processes entirely, requires deploying the shim and restarting `containerd`).
+- **Runtime options:** Supports either the default runtime with a small `pause` image (zero node-runtime intrusion, default) or an optional dedicated accounting-only containerd shim (eliminates workload processes entirely, requires deploying the shim and restarting `containerd`).
 
 ### Day 2 Evolution: In-Place `SandboxNode` Resize (Overview)
 
-Day 2 extends this API with `SandboxPool.status.pendingResize` (`sandboxNodeRef`, `previousResources`, `targetResources`, `phase`) and `SandboxNode.status.conditions[type=Resizing]`:
-
-- **Scale-up:** When utilization (`committedResources / allocatable`) exceeds a threshold and pool/node headroom allows, the controller atomically books the delta in `SandboxPool.status` (`pendingResize` + `allocatedResources`) and raises `SandboxNode.spec.resources`. `sandbox-manager` marks `Resizing=True, Ready=False`, updates the static Pod manifest, waits for Mirror Pod accounting at the new quota, then publishes the new `allocatable` and `Ready=True`.
-- **Scale-down:** After sustained low utilization, the controller writes `pendingResize` (without deducting `allocatedResources` yet) and lowers `SandboxNode.spec.resources`. `sandbox-manager` marks `Resizing=True, Ready=False` and re-checks against its authoritative local ledger: if covered, it rebuilds the static Pod and reports the new `allocatable` (after which the controller deducts `allocatedResources`); if rejected due to a concurrent sandbox start, it reports `ScaleDownRejected` and the controller transitions `pendingResize.phase` to `Cancelling` and restores `previousResources`.
-
-## Risks and Mitigations
-
-| Risk | Impact | Mitigation |
-| --- | --- | --- |
-| **Mirror Pod deletion / rebuild window** | Deleting the Mirror Pod (or updating a static Pod manifest in Day 2) leaves a brief window (typically a few seconds, or ~11–15s on kubelet `fileCheckFrequency`) where `kube-scheduler` cannot see the reservation. | Set `priorityClassName: system-node-critical` so `kube-scheduler` never preempts the Mirror Pod; kubelet's local admission still enforces node capacity locally during transient Mirror Pod recreation. |
-| **Controller restart mid-allocation** | Could double-book `SandboxPool.status.allocatedResources` or orphan a `SandboxNode`. | Two-phase booking via `status.pendingAllocation` + deterministic `SandboxNode` name (`<nodeName>`) + `NodeRef.UID` verification. |
-| **Node deleted and recreated with the same name** | Stale `SandboxNode` could be mistakenly picked up by the new node. | Bind `SandboxNode.spec.nodeRef` to `{name, uid}` (immutable); both `sandbox-pool-controller` and `sandbox-manager` validate UID equality. |
-| **Static `CPUManager` core pinning** | Setting `requests == limits` (`Guaranteed` QoS) on a placeholder Pod with integer CPUs locks physical cores to an idle container. | Omit `resources.limits` (keep `Burstable` QoS) and rely on `priorityClassName: system-node-critical` for `oom_score_adj: -997`. |
-| **Premature budget reclamation during active sandboxes** | Deleting a `SandboxNode` when a node loses a label while sandboxes still run could drop resource accounting. | `sandbox-pool-controller` keeps `SandboxNode` resources counted while `len(sn.Finalizers) > 0`; Day 2 adds a cleanup finalizer in `sandbox-manager` so the placeholder Pod stays until `committedResources == 0`. |
+- **Scale-up:** When sandbox utilization exceeds a threshold, the controller increases the node's reservation if both the pool and the node have spare capacity.
+- **Scale-down:** When utilization stays low, the controller returns unused capacity to the pool only after `sandbox-manager` confirms that the smaller reservation still covers all running and starting sandboxes.
 
 ## Test Plan
 
-- **Unit tests (`pkg/sandboxpool`, `pkg/sandboxmanager`):**
-  - Greedy multi-node split, `maxNodeShare` and `80%` free-resource caps, `Mi` memory flooring, `minNodeResources` floor, and non-`default` pool rejection.
-  - Effective Pod request calculation (containers, sidecar/regular init containers, pod-level requests, overhead, ignoring `Succeeded`/`Failed`).
-  - Two-phase `PendingAllocation` resume and rollback when a physical Node disappears or changes UID.
-  - Dynamic allocation on new eligible node join, `nodeSelector` watch filtering (with fail-open on transient `Get` errors), and stale `SandboxNode` reclamation on node deletion or label mismatch.
-  - Static Pod manifest generation (`priorityClassName: system-node-critical`, no `limits`, `hostNetwork: true`, optional `RuntimeClassName`), idempotent atomic writes, Mirror Pod accounting match/mismatch, and Node UID mismatch / deletion cleanup.
+- **Unit tests (`pkg/sandboxpool`, `pkg/sandboxmanager`)**
 - **API & CRD validation tests (kind cluster):**
   - Verify CRD CEL rules reject non-`default` `SandboxPool` names, `spec` mutations after creation, and invalid `spec.nodeSelector` operators/values/keys.
 - **End-to-end tests (multi-node kind cluster):**
-  - Deploy `sandbox-pool-controller` and `sandbox-manager` DaemonSet; verify `SandboxPool` splits into `SandboxNode`s, static placeholder Pods start with `oomScoreAdj: -997` and `priority: 2000001000`, and `SandboxNode.status` reports `Ready=True`.
+  - Deploy `sandbox-pool-controller` and `sandbox-manager` DaemonSet; verify `SandboxPool` splits into `SandboxNode`.
   - Verify adding/removing matching labels dynamically allocates remaining budget and reclaims stale `SandboxNode`s + placeholder Pods.
   - Verify deleting `SandboxPool/default` cascades via `OwnerReference` to delete all `SandboxNode`s and clean up local static Pod manifests.
-
-## Alternatives
-
-### 1. Placeholder Pod Runtime: `pause` Container vs. Dedicated Accounting-Only Shim
-
-- **`pause` container (Default):** Uses the node's default container runtime with a minimal `pause` image (`hostNetwork: true`). Zero node-runtime intrusion and works out of the box on managed Kubernetes clusters, at the cost of one idle `pause` process per node.
-- **Dedicated accounting-only shim (Optional via `RuntimeClassName`):** A custom containerd shim v2 handles CRI lifecycle calls in memory without spawning a workload process. Eliminates the workload process, but requires distributing the shim binary, editing containerd `config.toml`, and restarting `containerd` (best suited for node-image provisioning).
-
-### 2. Day 2 Resize Strategy: Rebuild Single Static Pod vs. Additive Static Pods
-
-- **Rebuild single Static Pod (Selected):** Maintains one manifest and one Pod per node and allows arbitrary target quotas, at the cost of a brief Mirror Pod replacement window during resize (mitigated by marking `Ready=False` during resize).
-- **Additive Static Pods:** Keeps a base Pod untouched and adds/removes supplemental Static Pods, avoiding a base visibility gap during resize, but consumes extra Pod slots, complicates per-node tracking, and restricts scale-down to discrete supplemental Pod increments.
-
-### 3. Deployment Model for `sandbox-manager`: DaemonSet vs. Host Binary
-
-- **DaemonSet (Selected):** Standard Kubernetes lifecycle, RBAC/ServiceAccount auth, and Helm deployment; safe to restart because sandboxes run under an out-of-band runtime rather than as child processes of `sandbox-manager`.
-- **Host systemd binary:** Decoupled from kubelet, but significantly harder to deploy, authenticate, and upgrade across fleets.
-
-## Implementation Plan
-
-- **Phase 1 (Initial Reservation & Reclamation):**
-  1. Add `SandboxPool` and `SandboxNode` CRDs (`pkg/apis/capacity/v1alpha1`) with CEL validation and generated clients.
-  2. Implement `sandbox-pool-controller` (greedy allocation, two-phase `PendingAllocation`, dynamic node join, stale `SandboxNode` reclamation).
-  3. Implement `sandbox-manager` placeholder Pod controller (Static Pod manifest sync, Mirror Pod accounting verification, periodic status heartbeat with pluggable `CommittedResourcesProvider`).
-  4. Add Helm chart templates, RBAC, and E2E tests.
-- **Phase 2 (Dynamic Resize & Graceful Offboarding):**
-  1. Wire `sandbox-manager`'s real local sandbox ledger into `CommittedResourcesProvider` and add `SandboxNode` cleanup finalizers for graceful draining.
-  2. Implement `SandboxPool.status.pendingResize`, `SandboxNode` scale-up/scale-down state machine, and `SandboxPool.spec.totalResources` safe updates.
