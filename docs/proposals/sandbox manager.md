@@ -39,14 +39,171 @@
 | **Cgroup 落位检查** | 启动时传 `--cgroup /agentcube-sandboxes.slice/sb-poc-3`，读取该 cgroup 的 `cgroup.procs` 与 `memory.current` | **成功。** `containerd-shim-kata-v2`、`virtiofsd` 和 `cloud-hypervisor` **全部落入** `0::/agentcube-sandboxes.slice/sb-poc-3`（与 `kubepods.slice` 平级），`memory.current` 正常计账（实测 ~126 MiB），销毁后该子目录被自动清理。 |
 | **网络接入（预建 TAP + Kata DAN）** | 用 `init-net.sh`（`TAP_COUNT=4`）创建 `sandbox-bridge`（`10.200.0.1/24`）及 `tap-0`~`tap-3`；在 `/run/kata-containers/dans/sb-net-poc.json` 写入 `host-tap`（`tap-0` / `10.200.0.10/24` / `02:42:ac:c8:00:0a`），以 `--net-host` 启动 `sb-net-poc` 并在 VM 内监听 `8080` | **成功。** VM 内 `eth0` 自动配好 `10.200.0.10/24` 与默认路由 `10.200.0.1`；VM 内 `ping 10.200.0.1` 0 丢包；宿主机 `ping 10.200.0.10` 0 丢包且 `curl http://10.200.0.10:8080/` 返回 `hello-from-microvm`；VM 内 `nc -zv 1.1.1.1 443` 外网出向连通；销毁后 `tap-0` 保留在网桥中可继续复用。 |
 
-## 5. 阶段性结论与后续待验证项
+## 5. 全链路集成与验证（Placeholder Pod + sandbox-manager + sandbox-proxy + E2B）
 
-1. **核心链路已跑通：** 无需 K8s Pod、无需 CRI，直接通过 `containerd` 独立 `agentcube` namespace + `io.containerd.kata.v2`（`runtime-rs`）+ `Cloud Hypervisor` 拉起单容器 MicroVM、精确按 `--cpus` / `--memory-limit` 静态分配 vCPU/内存、落入独立 `agentcube-sandboxes.slice`、通过预建 TAP + Kata DAN 完成双向/出向网络打通、执行命令以及干净回收均已实测通过。
-2. **发现并记录的工程注意点：**
-   - `kata-static-4.4.0-arm64.tar.zst` 内置的是 Rust 版 `runtime-rs` shim（已编译进 `CloudHypervisor` 驱动并自带 `cloud-hypervisor` 二进制），但由于上游 `src/runtime-rs/arch/aarch64-options.mk` 未设置 `CLHCMD`，**ARM64 官方包未生成 `configuration-clh-runtime-rs.toml`**（`x86_64` 包默认自带），在 ARM64 节点上需自行生成该配置，且块设备驱动需写 `virtio-blk-pci`（不兼容 Go 版的 `virtio-blk`）。
-   - 开启 `sandbox_cgroup_only = true` 并传入 `--cgroup /agentcube-sandboxes.slice/<sandbox-id>`（cgroupfs 路径）后，Kata 会把 shim、`virtiofsd` 和 `cloud-hypervisor` 统一放入该子 cgroup，且子 cgroup 的 `memory.max` 为 `max`（不额外加宿主机硬上限，便于在父级 `agentcube-sandboxes.slice` 统一配置 `cpu.weight` / `memory.min` 隔离）。
-   - **Kata DAN（`host-tap`）生效前提：** `[runtime]` 需配置 `dan_conf = "/run/kata-containers/dans"`，且启动容器时**不能**让 Kata 新建空 netns（`ctr` 需传 `--net-host`，Go SDK 则在 OCI Spec 中省略空 `network` namespace），否则 Kata 会因 `network_created = true` 提前跳过 DAN 配置加载。加 `--net-host` 仅让 Kata 在宿主机 netns 查找并挂载 `tap-*`，不会把宿主机网络暴露进 VM（VM 内仅可见 `lo` 与 `eth0`）。
-3. **后续待验证：**
-   - 多沙箱并发分配不同 TAP slot 及回收复用；
-   - 与占位 Pod / `sandbox-manager` 结合（本地端口代理或跨节点路由接入 AgentCube Router）；
-   - 在有真实硬件 KVM 的节点上测试冷启动延迟与并发密度。
+在单容器 MicroVM PoC 跑通后，在同一台 ARM64 实验机（`kata-poc`）上继续部署了完整的控制面与数据面组件，验证了从 **E2B Python SDK** 到 **Kata MicroVM 内执行命令**的端到端闭环。
+
+### 5.1 整体组件拓扑
+
+```text
+[宿主机 x86_64]
+  e2b-sdk/*.py (e2b==2.45.1)
+      │  SSH 隧道: -L 18081:127.0.0.1:18081
+      ▼
+[ARM64 实验机 kata-poc (10.0.2.15)]
+  ├─ router (:18081) ──┬─ 控制面 ──▶ workload-manager (:18080, --enable-vm-pool)
+  │                    │                 │  POST/DELETE http://10.0.2.15:30090/v1/sandboxes
+  │                    │                 ▼
+  │                    │             sandbox-manager (DaemonSet + NodePort :30090, externalTrafficPolicy=Local)
+  │                    │                 ├── 占位 Static Pod (/etc/kubernetes/manifests/agentcube-placeholder.yaml)
+  │                    │                 ├── 记账 & 剩余配额准入 (SandboxNode.status.allocatable / committedResources / nodeIP)
+  │                    │                 ├── 读写 /var/lib/sandbox-pool/sandbox-net-state.json
+  │                    │                 └── containerd (/run/containerd/containerd.sock, ns=agentcube)
+  │                    │                         └── Kata runtime-rs + Cloud Hypervisor MicroVM (10.200.0.x, envd:49983)
+  │                    │
+  │                    └─ 数据面 (Host: 49983-<sandboxID>.localhost:18081)
+  │                                      ▼
+  │                              sandbox-proxy (DaemonSet, hostNetwork, :10443, 只读 /var/lib/sandbox-pool)
+  │                                      └──▶ MicroVM (10.200.0.x:49983 / :6633)
+  └─ K3s v1.37.3+k3s1 (独立 /run/k3s/containerd/containerd.sock)
+       ├── sandbox-pool-controller (Deployment) -> SandboxPool/default -> SandboxNode/kata-poc
+       ├── agentcube-redis (Pod, agentcube ns, 密码 e2e-pass)
+       └── CodeInterpreter/e2b-vm-demo (default ns, sandboxPoolName: default)
+```
+
+### 5.2 各阶段实测结果
+
+| 验证阶段 | 关键操作 | 实测结果 |
+| --- | --- | --- |
+| **1. K3s + 占位 Pod** | 安装单节点 K3s（开启 `--kubelet-arg=pod-manifest-path=/etc/kubernetes/manifests`），部署 `sandbox-pool-controller`、`sandbox-manager`，创建 `SandboxPool/default`（`1 CPU / 1Gi`，`minNodeResources: 500m / 512Mi`，`maxNodeShare: 50`） | `SandboxNode/kata-poc` 为 `Ready=True`（`PlaceholderAccounted`），Mirror Pod `agentcube-placeholder-kata-poc` 运行中，`status.nodeIP = 10.0.2.15`，K3s 节点已计账。 |
+| **2. `sandbox-manager` API + 记账** | 通过 `NodePort :30090` 调用 `POST /v1/sandboxes`（含超额请求与额度内请求）及 `DELETE /v1/sandboxes/{id}` | 超额请求直接返回 `HTTP 409` 且不消耗 TAP；额度内请求自动分配空闲 TAP、拉起 MicroVM、探测 `:49983/health` 就绪后返回 `{"sandboxId","status":"ready","entrypoint":"10.0.2.15"}`；`SandboxNode.status.committedResources` 实时同步；删除后 MicroVM、DAN 文件、TAP 槽位与记账全部干净回收，重复删除返回 `404`。 |
+| **3. `sandbox-proxy` 路由** | 导入 `sandbox-proxy/agentcube-sandbox-proxy-linux-arm64.tar`，部署 DaemonSet（`hostNetwork: true`，`:10443`，只读挂载 `/var/lib/sandbox-pool`） | 通过 `X-Sandbox-Id` + `X-Sandbox-Port` 请求 `http://10.0.2.15:10443/health` 返回 `204 No Content`，访问 `:6633` 返回 `200 OK`（`ok`）；不存在的沙箱被拒绝。 |
+| **4. E2B 控制面 + 数据面全链路** | 基于 `feat/e2b-vmpool-integration` 分支编译 `workload-manager` & `router`，使用宿主机 `e2b==2.45.1` Python SDK（[e2b-sdk/](../../e2b-sdk/) 下 5 个脚本） | `create_and_get.py` → `list.py` → `connect.py` → `run_command.py`（执行 `uname -a && nproc && echo hello-from-e2b-sdk`，在 MicroVM 内核 `6.18.62 aarch64` 内返回 `exit_code: 0`）→ `delete.py` 全链路跑通；TTL 到期后 `workload-manager` GC 也能自动回收 MicroVM 和 TAP 槽位。 |
+
+---
+
+## 6. 复现与重启环境指南
+
+### 6.1 从现有镜像快速恢复（推荐）
+
+实验机磁盘镜像与密钥已保留在宿主机 `/root/kata-vm/` 目录中（`worker.qcow2`、`nvram.fd`、`cidata.iso`、`lab-key`、`kata-static-4.4.0-arm64.tar.zst`），可直接拉起：
+
+#### 第 1 步：在宿主机启动 ARM64 实验机
+
+```bash
+cd /root/kata-vm
+qemu-system-aarch64 \
+  -machine virt,virtualization=on,gic-version=3 \
+  -cpu cortex-a72 -accel tcg,thread=multi -smp 4 -m 4096 \
+  -drive if=pflash,format=raw,readonly=on,file=/usr/share/AAVMF/AAVMF_CODE.fd \
+  -drive if=pflash,format=raw,file=nvram.fd \
+  -drive if=virtio,format=qcow2,file=worker.qcow2 \
+  -drive if=virtio,format=raw,readonly=on,file=cidata.iso \
+  -netdev user,id=n,hostfwd=tcp:127.0.0.1:22222-:22 \
+  -device virtio-net-pci,netdev=n,romfile= \
+  -display none -serial file:console.log -monitor none \
+  -daemonize -pidfile qemu.pid
+```
+
+等待约 20~40 秒后 SSH 登录：
+
+```bash
+ssh -p 22222 -i /root/kata-vm/lab-key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null debian@127.0.0.1
+```
+
+#### 第 2 步：在实验机内恢复重启易失项（网桥/TAP 与 E2B 进程）
+
+`worker.qcow2` 中已持久化 K3s、`containerd`、Kata 配置、`envd-demo:6633-arm64`（含 `/bin/bash`）以及 K8s 内的 `sandbox-pool-controller`、`sandbox-manager`、`sandbox-proxy`、`agentcube-redis`、`SandboxPool`、`CodeInterpreter` 等全部对象。重启后只需恢复以下非持久化项：
+
+1. **重建 `sandbox-bridge`、TAP 设备（`tap-0`~`tap-3`）、iptables NAT 规则与状态文件：**
+   （在宿主机先将 `docs/proposals/placeholder-pod-proposal/init-net.sh` 拷入实验机，修改 `TAP_COUNT=4` 后执行）
+   ```bash
+   sudo bash /tmp/init-net.sh /var/lib/sandbox-pool/sandbox-net-state.json
+   sudo mkdir -p /run/kata-containers/dans
+   ```
+   确认 K3s 核心 Pod 均为 `Running`：
+   ```bash
+   sudo k3s kubectl get pods -A
+   sudo k3s kubectl get sandboxnodes
+   ```
+
+2. **启动 `workload-manager` 与 `router`（如 `/tmp/e2b-poc` 在重启后被清空，需从宿主机重新 `scp` 二进制）：**
+   ```bash
+   # 在宿主机交叉编译（feat/e2b-vmpool-integration 分支，需补上 router 的 /sandboxes 路由别名）
+   # CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/workload-manager-e2b-arm64 ./cmd/workload-manager
+   # CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/router-e2b-arm64 ./cmd/router
+
+   # 在实验机内启动
+   REDIS_IP=$(sudo k3s kubectl -n agentcube get pod agentcube-redis -o jsonpath='{.status.podIP}')
+
+   nohup env KUBECONFIG=/etc/rancher/k3s/k3s.yaml \
+     REDIS_ADDR="${REDIS_IP}:6379" \
+     REDIS_PASSWORD="e2e-pass" \
+     /tmp/e2b-poc/workload-manager-e2b-arm64 \
+     --port=18080 \
+     --enable-vm-pool \
+     --sandbox-manager-node-port=30090 \
+     --sandbox-proxy-port=10443 \
+     --default-namespace=default \
+     > /tmp/e2b-poc/workload-manager.log 2>&1 < /dev/null &
+
+   nohup env REDIS_ADDR="${REDIS_IP}:6379" \
+     REDIS_PASSWORD="e2e-pass" \
+     WORKLOAD_MANAGER_URL="http://127.0.0.1:18080" \
+     AGENTCUBE_NAMESPACE="default" \
+     /tmp/e2b-poc/router-e2b-arm64 \
+     --port=18081 \
+     > /tmp/e2b-poc/router.log 2>&1 < /dev/null &
+   ```
+
+3. **在宿主机建立 SSH 端口转发并运行 E2B Python SDK 验证：**
+   ```bash
+   ssh -f -N -p 22222 -i /root/kata-vm/lab-key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+     -o ServerAliveInterval=30 -L 18081:127.0.0.1:18081 debian@127.0.0.1
+
+   # 创建并获取详情
+   python3 e2b-sdk/create_and_get.py
+   # 列出沙箱
+   python3 e2b-sdk/list.py
+   # 数据面执行命令
+   python3 e2b-sdk/run_command.py <sandbox_id> "uname -a && nproc"
+   # 删除沙箱
+   python3 e2b-sdk/delete.py <sandbox_id>
+   ```
+
+4. **关闭实验机（释放宿主机 ~5 GiB 内存）：**
+   ```bash
+   pkill -f "18081:127.0.0.1:18081" || true
+   ssh -p 22222 -i /root/kata-vm/lab-key debian@127.0.0.1 'sudo poweroff'
+   ```
+
+### 6.2 从零搭建关键步骤速查
+
+若需在全新节点从零复现，按以下顺序执行即可：
+
+1. **宿主机运行时**：安装 `containerd`（独立 `/run/containerd/containerd.sock`）与 Kata 4.4.0 静态包，配置 `configuration-clh-runtime-rs.toml`（`virtio-blk-pci`、`dan_conf = "/run/kata-containers/dans"`、`sandbox_cgroup_only = true`、`static_sandbox_resource_mgmt = true`），导入带 `/bin/bash` 和 `envd` 的镜像到 `ctr -n agentcube`。
+2. **网络池初始化**：运行 [init-net.sh](placeholder-pod-proposal/init-net.sh) 生成 `sandbox-bridge`、`tap-*`、NAT 规则和 `/var/lib/sandbox-pool/sandbox-net-state.json`。
+3. **K3s 集群**：安装 K3s（`--disable=traefik,servicelb,metrics-server,local-storage --write-kubeconfig-mode=644 --kubelet-arg=pod-manifest-path=/etc/kubernetes/manifests`），单节点测试时给节点打标 `placeholder=true` 并移除 `node-role.kubernetes.io/control-plane` 标签。
+4. **CRD 安装**：使用 `kubectl apply --server-side` 安装 `manifests/charts/base/crds/`（4 个 AgentCube CRD）以及 `sigs.k8s.io/agent-sandbox@v1.0.12/k8s/crds/`（4 个 `agent-sandbox` CRD，确保 `workload-manager` cache 同步不超时退出）。
+5. **部署组件**：
+   - 导入并部署 `sandbox-pool-controller`、`sandbox-manager`（DaemonSet 挂载目录 `/var/lib/sandbox-pool`、`/etc/kubernetes/manifests`、`/run/containerd/containerd.sock`、`/run/kata-containers/dans` + NodePort `30090` `externalTrafficPolicy: Local`）；
+   - 导入并部署 [sandbox-proxy.yaml](../../sandbox-proxy/sandbox-proxy.yaml)（`:10443`，只读挂载 `/var/lib/sandbox-pool`）；
+   - 创建 `SandboxPool/default`、`CodeInterpreter/e2b-vm-demo`、`agentcube-redis`；
+   - 启动 `workload-manager`（`--enable-vm-pool`）与 `router`（不开启 OIDC）。
+
+---
+
+## 7. 关键工程踩坑记录
+
+1. **ARM64 Kata `runtime-rs` 缺少 CLH 配置 & 块设备驱动差异**：`kata-static-4.4.0-arm64.tar.zst` 未生成 `configuration-clh-runtime-rs.toml`，需手写且 `vm_rootfs_driver` / `block_device_driver` 必须填 `virtio-blk-pci`。
+2. **Kata DAN（`host-tap`）生效前提**：容器 OCI Spec 中必须省略空 `network` namespace（`ctr --net-host` / Go SDK `oci.WithHostNamespace(specs.NetworkNamespace)`），否则 Kata 会建空 netns 并跳过 DAN 加载。
+3. **containerd Go SDK 在非特权容器内创建容器**：使用 `oci.WithImageConfig(img)` 会触发客户端本地 `mount`（报 `operation not permitted`）；改为读取 `img.Spec()` 手动组装 `WithProcessArgs`/`WithEnv`/`WithProcessCwd` 即可免特权运行。
+4. **单文件 `hostPath` 挂载遇到编辑器换 inode 脱离**：`sandbox-manager` 必须挂载整个目录 `/var/lib/sandbox-pool`（`DirectoryOrCreate`），不能挂载单个 `sandbox-net-state.json` 文件，否则宿主机侧编辑/替换文件后容器会继续写旧 inode。
+5. **`sandbox-proxy` 非 root 监听端口**：Pod 以 UID `10002` + `hostNetwork: true` 运行，监听 `443` 会报 `permission denied`；改为监听 `10443` 即可免特权直接启动。
+6. **官方 `e2b` Python SDK（`v2.45.1`）适配要点**：
+   - 客户端本地强制校验 `api_key` 非空且匹配 `^e2b_[0-9a-f]+$`；
+   - SDK 调用 `POST /sandboxes` 和 `POST /sandboxes/{id}/connect`，Router 需同时注册 `/sandboxes` 与 `/v2/sandboxes` 路由；
+   - SDK `commands.run()` 在 `envd` 内固定通过 `/bin/bash -l -c` 执行，沙箱镜像内必须包含 `/bin/bash`；
+   - 本地无域名泛解析时，数据面可通过 `sandbox_url="http://49983-<sandbox_id>.localhost:18081"`（利用系统自带 `*.localhost -> 127.0.0.1` 解析）直达 Router 数据面中间件；
+   - QEMU TCG 下冷启动约 55~65s，创建请求需将 `request_timeout` 调大到 `120` 秒。
+7. **宿主机资源注意**：外层开发机仅 15 GiB 内存且无 Swap，QEMU 实验机单进程约占 5.6 GiB，避免与多节点 Kind 集群并行运行以防内存耗尽导致 SSH 卡死。
