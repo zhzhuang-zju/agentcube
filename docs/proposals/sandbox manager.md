@@ -1,5 +1,14 @@
 # Kata + Cloud Hypervisor 单容器 MicroVM PoC 记录
 
+## 新版 sandbox-proxy：每槽位独立 netns（2026-12-24）
+
+下文原 Bridge + TAP 操作仅作历史记录。**新版不要再运行旧的 `init-net.sh`**。先部署 [sandbox-proxy](../../sandbox-proxy/sandbox-proxy/sandbox-proxy.yaml)，由 `sandbox-net-init` 创建四个槽位。它保留已有状态文件，升级前需排空旧沙箱，确认旧数据不再使用后再移除旧格式文件并重启初始化容器。
+
+- 管理器 DaemonSet 使用 `hostNetwork: true`、`dnsPolicy: ClusterFirstWithHostNet`，UID/GID `10001:10001`，与代理的 manager UID/GID 一致。节点需为该受信任的管理器提供 containerd socket 访问以及静态清单、DAN 和网络状态目录写权限。网络状态目录必须整体挂载，不能只挂载文件。确保 API 和探针端口在主机网络上无冲突，并限制管理 API 的访问来源。
+- Kata `runtime-rs` 4.4.0 会先在 shim 所在的命名空间查找 TAP，随后才使用 DAN 的 `netns`。在每台节点上将 [启动器](../../hack/containerd-shim-agentcube-v2) 安装为 `/usr/local/bin/containerd-shim-agentcube-v2`（root 所有、0755，需在 containerd 的 PATH 中），管理器添加 `--kata-runtime=io.containerd.agentcube.v2`。启动器依赖 `/usr/bin/nsenter`、现有 `/usr/local/bin/containerd-shim-kata-v2` 及默认 DAN 目录 `/run/kata-containers/dans`。无需替换原 Kata shim。
+- 管理器的 `--vm-ip=10.0.0.2`、`--vm-gateway-ip=10.0.0.1`、`--tap-name=tap` 和 `--health-check-port=49983` 必须与初始化脚本一致。宿主机通过 `veth_ip` 探测，不直连复用的 Guest IP。`sandbox-manager` 是初始化完成后的唯一状态写入者。
+- `free → creating → running → free`：健康检查通过后才发布代理路由。创建 API 仍返回 `ready`。实测 `ac-net-test` 位于 `netns-0`，通过代理 10443 转发至 `49983/health` 返回 204，`6633/` 返回 200；删除后槽位恢复，TAP 保留。
+
 ## 1. PoC 目标
 
 在不创建 Kubernetes Pod（绕过 API Server / kubelet Pod 链路）的前提下，验证节点侧直接通过 `containerd`（独立 namespace）+ `Kata Containers` + `Cloud Hypervisor` 拉起、接入独立网络（预建 TAP 池 + Kata DAN）、执行命令并清理**单容器 MicroVM 沙箱**的完整链路。

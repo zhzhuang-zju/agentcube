@@ -83,6 +83,9 @@ func main() {
 	flag.StringVar(&kataRuntimeConfig, "kata-runtime-config", sandboxmanager.DefaultKataRuntimeConfig, "Path to the Kata Containers configuration TOML file.")
 	flag.StringVar(&danConfDir, "dan-conf-dir", sandboxmanager.DefaultDANConfDir, "Directory for Kata DAN host-tap JSON files.")
 	flag.StringVar(&netStateFile, "net-state-file", sandboxmanager.DefaultNetStateFile, "Path to the TAP network pool state JSON file.")
+	vmIP := flag.String("vm-ip", sandboxmanager.DefaultVMIP, "Guest IPv4 address configured by sandbox-net-init.")
+	vmGateway := flag.String("vm-gateway-ip", sandboxmanager.DefaultVMGateway, "Guest gateway configured by sandbox-net-init.")
+	tapName := flag.String("tap-name", sandboxmanager.DefaultTapName, "TAP name inside each sandbox network namespace.")
 	flag.StringVar(&cgroupParent, "cgroup-parent", sandboxmanager.DefaultCgroupParent, "Parent cgroup slice for sandboxes.")
 	flag.StringVar(&defaultSandboxImage, "default-sandbox-image", sandboxmanager.DefaultSandboxImage, "Default container image for CreateSandbox requests.")
 	flag.IntVar(&healthCheckPort, "health-check-port", sandboxmanager.DefaultHealthCheckPort, "Port inside the sandbox MicroVM to probe for readiness.")
@@ -139,6 +142,9 @@ func main() {
 		RuntimeName:        kataRuntime,
 		RuntimeConfigPath:  kataRuntimeConfig,
 		DANConfDir:         danConfDir,
+		VMIP:               *vmIP,
+		VMGateway:          *vmGateway,
+		TapName:            *tapName,
 		CgroupParent:       cgroupParent,
 		DefaultImage:       defaultSandboxImage,
 		DefaultHealthPort:  healthCheckPort,

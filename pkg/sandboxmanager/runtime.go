@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -34,6 +35,7 @@ import (
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/containers"
 	"github.com/containerd/containerd/v2/pkg/cio"
+	"github.com/containerd/containerd/v2/pkg/identifiers"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/oci"
 	"github.com/containerd/errdefs"
@@ -54,6 +56,10 @@ const (
 	DefaultKataRuntimeConfig = "/opt/kata/share/defaults/kata-containers/runtime-rs/configuration-clh-runtime-rs.toml"
 	// DefaultDANConfDir is the directory where Kata runtime-rs looks for per-sandbox DAN JSON files.
 	DefaultDANConfDir = "/run/kata-containers/dans"
+	// These defaults must match sandbox-net-init's TC rules.
+	DefaultVMIP      = "10.0.0.2"
+	DefaultVMGateway = "10.0.0.1"
+	DefaultTapName   = "tap"
 	// DefaultCgroupParent is the parent cgroup slice for AgentCube sandboxes.
 	DefaultCgroupParent = "/agentcube-sandboxes.slice"
 	// DefaultSandboxImage is the default container image when not specified in CreateSandboxRequest.
@@ -80,6 +86,9 @@ type RuntimeConfig struct {
 	RuntimeName         string
 	RuntimeConfigPath   string
 	DANConfDir          string
+	VMIP                string
+	VMGateway           string
+	TapName             string
 	CgroupParent        string
 	DefaultImage        string
 	DefaultHealthPort   int
@@ -89,6 +98,15 @@ type RuntimeConfig struct {
 }
 
 func (c *RuntimeConfig) applyDefaults() {
+	if c.VMIP == "" {
+		c.VMIP = DefaultVMIP
+	}
+	if c.VMGateway == "" {
+		c.VMGateway = DefaultVMGateway
+	}
+	if c.TapName == "" {
+		c.TapName = DefaultTapName
+	}
 	if c.SocketPath == "" {
 		c.SocketPath = DefaultContainerdSocket
 	}
@@ -165,12 +183,15 @@ func NewContainerdRuntime(cfg RuntimeConfig, netState *NetStateStore) *Container
 		cfg:      cfg,
 		netState: netState,
 		httpClient: &http.Client{
-			Timeout: 2 * time.Second,
+			Timeout:       2 * time.Second,
+			Transport:     &http.Transport{DisableKeepAlives: true},
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
 }
 
 type kataDANConfig struct {
+	NetNS   string          `json:"netns"`
 	Devices []kataDANDevice `json:"devices"`
 }
 
@@ -187,8 +208,15 @@ type kataDANHostTap struct {
 }
 
 type kataDANNetworkInfo struct {
-	Interface kataDANInterface `json:"interface"`
-	Routes    []kataDANRoute   `json:"routes"`
+	Interface kataDANInterface  `json:"interface"`
+	Routes    []kataDANRoute    `json:"routes"`
+	Neighbors []kataDANNeighbor `json:"neighbors"`
+}
+
+type kataDANNeighbor struct {
+	IPAddress    string `json:"ip_address"`
+	HardwareAddr string `json:"hardware_addr"`
+	State        int    `json:"state"`
 }
 
 type kataDANInterface struct {
@@ -214,6 +242,9 @@ func (r *ContainerdRuntime) CreateSandbox(ctx context.Context, req CreateSandbox
 	if sandboxID == "" {
 		sandboxID = "sb-" + uuid.New().String()[:8]
 	}
+	if err := identifiers.Validate(sandboxID); err != nil {
+		return nil, fmt.Errorf("%w: invalid sandbox id: %w", ErrInvalidRequest, err)
+	}
 	imageName := req.Image
 	if imageName == "" {
 		imageName = r.cfg.DefaultImage
@@ -233,12 +264,12 @@ func (r *ContainerdRuntime) CreateSandbox(ctx context.Context, req CreateSandbox
 	healthPort := r.cfg.DefaultHealthPort
 
 	// 1. Check remaining SandboxNode quota and reserve a free TAP slot in sandbox-net-state.json.
-	slot, gateway, err := r.netState.AllocateSlot(sandboxID, reqCPUMilli, int64(memoryBytes))
+	slot, err := r.netState.AllocateSlot(sandboxID, reqCPUMilli, int64(memoryBytes), r.cfg.VMIP, healthPort)
 	if err != nil {
 		return nil, fmt.Errorf("failed to allocate tap slot: %w", err)
 	}
 	klog.Infof("Allocated TAP slot %s (%s, %s) for sandbox %s (cpu=%dm, mem=%d)",
-		slot.TapName, slot.VMIP, slot.MAC, sandboxID, reqCPUMilli, memoryBytes)
+		slot.NetNS, slot.VethIP, *slot.MAC, sandboxID, reqCPUMilli, memoryBytes)
 
 	danPath := filepath.Join(r.cfg.DANConfDir, sandboxID+".json")
 	var (
@@ -274,7 +305,11 @@ func (r *ContainerdRuntime) CreateSandbox(ctx context.Context, req CreateSandbox
 	}()
 
 	// 2. Write Kata DAN config for host-tap networking.
-	if err := r.writeDANConfig(danPath, slot, gateway); err != nil {
+	veth, err := net.InterfaceByName(slot.VethName)
+	if err != nil {
+		return nil, fmt.Errorf("look up host veth %s: %w", slot.VethName, err)
+	}
+	if err := r.writeDANConfig(danPath, slot, veth.HardwareAddr.String()); err != nil {
 		return nil, err
 	}
 
@@ -348,12 +383,12 @@ func (r *ContainerdRuntime) CreateSandbox(ctx context.Context, req CreateSandbox
 		return nil, fmt.Errorf("failed to start task for %s: %w", sandboxID, err)
 	}
 	pid := task.Pid()
-	klog.Infof("Started sandbox %s (pid=%d, vmIp=%s, tap=%s), waiting for health check on port %d",
-		sandboxID, pid, slot.VMIP, slot.TapName, healthPort)
+	klog.Infof("Started sandbox %s (pid=%d, vethIp=%s, netns=%s), waiting for health check on port %d",
+		sandboxID, pid, slot.VethIP, slot.NetNS, healthPort)
 
-	// 4. Poll health check on http://<VMIP>:<healthPort>/health until ready.
-	if err := r.waitForHealth(ctx, slot.VMIP, healthPort); err != nil {
-		return nil, fmt.Errorf("sandbox %s failed health check on %s:%d: %w", sandboxID, slot.VMIP, healthPort, err)
+	// 4. The guest IP is shared; only the host-side veth IP identifies this VM.
+	if err := r.waitForHealth(ctx, slot.VethIP, healthPort); err != nil {
+		return nil, fmt.Errorf("sandbox %s failed health check on %s:%d: %w", sandboxID, slot.VethIP, healthPort, err)
 	}
 
 	// 5. Mark TAP slot ready in sandbox-net-state.json.
@@ -363,11 +398,11 @@ func (r *ContainerdRuntime) CreateSandbox(ctx context.Context, req CreateSandbox
 	}
 
 	succeeded = true
-	klog.Infof("Sandbox %s is ready (vmIp=%s, tap=%s, pid=%d)", sandboxID, readySlot.VMIP, readySlot.TapName, pid)
+	klog.Infof("Sandbox %s is ready (vethIp=%s, netns=%s, pid=%d)", sandboxID, readySlot.VethIP, readySlot.NetNS, pid)
 
 	return &CreateSandboxResponse{
 		SandboxID:  sandboxID,
-		Status:     readySlot.Status,
+		Status:     SlotStatusReady,
 		Entrypoint: r.netState.NodeIP(),
 	}, nil
 }
@@ -375,8 +410,8 @@ func (r *ContainerdRuntime) CreateSandbox(ctx context.Context, req CreateSandbox
 // DeleteSandbox force-kills the containerd task (SIGKILL), removes the container, snapshot,
 // and Kata DAN config, then releases the TAP slot and committed resource accounting.
 func (r *ContainerdRuntime) DeleteSandbox(ctx context.Context, sandboxID string) (*DeleteSandboxResponse, error) {
-	if sandboxID == "" {
-		return nil, fmt.Errorf("%w: sandboxId is required", ErrInvalidRequest)
+	if err := identifiers.Validate(sandboxID); err != nil {
+		return nil, fmt.Errorf("%w: invalid sandbox id: %w", ErrInvalidRequest, err)
 	}
 
 	ctdClient, err := containerd.New(r.cfg.SocketPath)
@@ -497,34 +532,33 @@ func parseMemoryBytes(memory string) (uint64, error) {
 	return uint64(val), nil
 }
 
-func (r *ContainerdRuntime) writeDANConfig(danPath string, slot NetSlot, gateway string) error {
+func (r *ContainerdRuntime) writeDANConfig(danPath string, slot SandboxRecord, gatewayMAC string) error {
 	if err := os.MkdirAll(filepath.Dir(danPath), 0o755); err != nil {
 		return fmt.Errorf("failed to ensure DAN config dir: %w", err)
 	}
-	if gateway == "" {
-		gateway = "10.200.0.1"
-	}
-
 	dan := kataDANConfig{
+		NetNS: filepath.Join("/run/netns", slot.NetNS),
 		Devices: []kataDANDevice{
 			{
 				Name:     "eth0",
-				GuestMAC: slot.MAC,
+				GuestMAC: *slot.MAC,
 				Device: kataDANHostTap{
 					Type:    "host-tap",
-					TapName: slot.TapName,
+					TapName: r.cfg.TapName,
 				},
 				NetworkInfo: kataDANNetworkInfo{
 					Interface: kataDANInterface{
-						IPAddresses: []string{slot.VMIP + "/24"},
+						IPAddresses: []string{*slot.VMIP + "/24"},
 						MTU:         1500,
 						NType:       "tuntap",
 					},
+					// TC redirects IPv4 only; ARP cannot discover the host gateway.
+					Neighbors: []kataDANNeighbor{{IPAddress: r.cfg.VMGateway + "/32", HardwareAddr: gatewayMAC, State: 0x80}},
 					Routes: []kataDANRoute{
 						{
 							Dest:    "",
-							Gateway: gateway,
-							Source:  slot.VMIP,
+							Gateway: r.cfg.VMGateway,
+							Source:  *slot.VMIP,
 							MTU:     1500,
 						},
 					},

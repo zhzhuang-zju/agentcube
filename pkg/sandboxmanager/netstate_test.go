@@ -34,20 +34,16 @@ func TestNetStateStoreLifecycle(t *testing.T) {
 	dir := t.TempDir()
 	statePath := filepath.Join(dir, "sandbox-net-state.json")
 
-	initial := NetState{
-		Bridge:   "sandbox-bridge",
-		Gateway:  "10.200.0.1",
-		Firewall: "iptables",
-		Slots: []NetSlot{
-			{Slot: 0, TapName: "tap-0", VMIP: "10.200.0.10", MAC: "02:42:ac:c8:00:0a"},
-			{Slot: 1, TapName: "tap-1", VMIP: "10.200.0.11", MAC: "02:42:ac:c8:00:0b"},
-		},
-	}
-	raw, err := json.MarshalIndent(initial, "", "  ")
-	require.NoError(t, err)
+	raw := []byte(`{"slots":[
+		{"slot":0,"netns":"netns-0","veth_name":"veth-0","veth_ip":"172.20.0.10","vm_port":"","sandbox_id":null,"vm_ip":null,"mac":"02:42:ac:14:00:0a","status":"free","created_at":"","updated_at":"","last_heartbeat":""},
+		{"slot":1,"netns":"netns-1","veth_name":"veth-1","veth_ip":"172.20.0.11","vm_port":"","sandbox_id":null,"vm_ip":null,"mac":"02:42:ac:14:00:0b","status":"free","created_at":"","updated_at":"","last_heartbeat":""}
+	]}`)
 	require.NoError(t, os.WriteFile(statePath, raw, 0o644))
 
 	store := NewNetStateStore(statePath)
+	allocate := func(id string, cpu, mem int64) (SandboxRecord, error) {
+		return store.AllocateSlot(id, cpu, mem, DefaultVMIP, DefaultHealthCheckPort)
+	}
 	store.SetNodeIP("10.0.2.15")
 	require.Equal(t, "10.0.2.15", store.NodeIP())
 
@@ -60,19 +56,30 @@ func TestNetStateStoreLifecycle(t *testing.T) {
 	)
 
 	// Node not ready yet -> must reject.
-	_, _, err = store.AllocateSlot("sb-0", cpu500m, mem256M)
+	_, err := allocate("sb-0", cpu500m, mem256M)
 	require.ErrorIs(t, err, ErrNodeNotReady)
 
 	// Mark node ready with 1 CPU / 1Gi allocatable quota.
 	store.SetAllocatable(cpu1000, mem1Gi, true)
 
-	slot0, gw, err := store.AllocateSlot("sb-1", cpu500m, mem512M)
+	slot0, err := allocate("sb-1", cpu500m, mem512M)
 	require.NoError(t, err)
-	require.Equal(t, "10.200.0.1", gw)
-	require.Equal(t, "tap-0", slot0.TapName)
-	require.Equal(t, "10.200.0.10", slot0.VMIP)
+	require.Equal(t, "netns-0", slot0.NetNS)
+	require.Equal(t, "172.20.0.10", slot0.VethIP)
+	require.Equal(t, "10.0.0.2", *slot0.VMIP)
+	require.Equal(t, "49983", slot0.VMPort)
 	require.Equal(t, SlotStatusCreating, slot0.Status)
-	require.Equal(t, "sb-1", slot0.SandboxID)
+	require.Equal(t, "sb-1", *slot0.SandboxID)
+	danPath := filepath.Join(dir, "sb-1.json")
+	runtime := NewContainerdRuntime(RuntimeConfig{}, store)
+	require.NoError(t, runtime.writeDANConfig(danPath, slot0, "02:42:ac:15:00:00"))
+	dan, err := os.ReadFile(danPath)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"netns":"/run/netns/netns-0","devices":[{"name":"eth0","guest_mac":"02:42:ac:14:00:0a",
+		"device":{"type":"host-tap","tap_name":"tap"},"network_info":{
+		"interface":{"ip_addresses":["10.0.0.2/24"],"mtu":1500,"ntype":"tuntap"},
+		"neighbors":[{"ip_address":"10.0.0.1/32","hardware_addr":"02:42:ac:15:00:00","state":128}],
+		"routes":[{"dest":"","gateway":"10.0.0.1","source":"10.0.0.2","mtu":1500}]}}]}`, string(dan))
 	require.NotEmpty(t, slot0.CreatedAt)
 
 	committed := store.GetCommittedResources(context.Background())
@@ -81,25 +88,25 @@ func TestNetStateStoreLifecycle(t *testing.T) {
 
 	readySlot, err := store.MarkSlotReady("sb-1")
 	require.NoError(t, err)
-	require.Equal(t, SlotStatusReady, readySlot.Status)
+	require.Equal(t, "running", readySlot.Status)
 	require.NotEmpty(t, readySlot.LastHeartbeat)
 
 	// Duplicate sandbox ID must be rejected.
-	_, _, err = store.AllocateSlot("sb-1", cpu500m, mem256M)
+	_, err = allocate("sb-1", cpu500m, mem256M)
 	require.ErrorIs(t, err, ErrDuplicateSandboxID)
 
 	// Request exceeding remaining CPU (500m remaining) must be rejected without consuming a slot.
-	_, _, err = store.AllocateSlot("sb-too-big-cpu", cpu1000, mem256M)
+	_, err = allocate("sb-too-big-cpu", cpu1000, mem256M)
 	require.ErrorIs(t, err, ErrInsufficientResources)
 
 	// Request exceeding remaining memory (512Mi remaining) must be rejected without consuming a slot.
-	_, _, err = store.AllocateSlot("sb-too-big-mem", cpu500m, mem1Gi)
+	_, err = allocate("sb-too-big-mem", cpu500m, mem1Gi)
 	require.ErrorIs(t, err, ErrInsufficientResources)
 
 	// Request fitting exact remaining quota (500m CPU, 512Mi mem) succeeds.
-	slot1, _, err := store.AllocateSlot("sb-2", cpu500m, mem512M)
+	slot1, err := allocate("sb-2", cpu500m, mem512M)
 	require.NoError(t, err)
-	require.Equal(t, "tap-1", slot1.TapName)
+	require.Equal(t, "netns-1", slot1.NetNS)
 
 	committed = store.GetCommittedResources(context.Background())
 	require.Equal(t, cpu1000, committed.Cpu().MilliValue())
@@ -107,7 +114,7 @@ func TestNetStateStoreLifecycle(t *testing.T) {
 
 	// Expand allocatable to 2 CPU / 2Gi so quota check passes, then hit TAP slot exhaustion.
 	store.SetAllocatable(2*cpu1000, 2*mem1Gi, true)
-	_, _, err = store.AllocateSlot("sb-3", cpu500m, mem256M)
+	_, err = allocate("sb-3", cpu500m, mem256M)
 	require.ErrorIs(t, err, ErrNoFreeTAPSlot)
 
 	// Releasing sb-2 frees both its TAP slot and committed resources.
@@ -124,14 +131,38 @@ func TestNetStateStoreLifecycle(t *testing.T) {
 	require.Equal(t, cpu500m, committed.Cpu().MilliValue())
 	require.Equal(t, mem512M, committed.Memory().Value())
 
-	reused, _, err := store.AllocateSlot("sb-3", cpu500m, mem256M)
+	reused, err := allocate("sb-3", cpu500m, mem256M)
 	require.NoError(t, err)
-	require.Equal(t, "tap-1", reused.TapName)
-	require.Equal(t, "sb-3", reused.SandboxID)
+	require.Equal(t, "netns-1", reused.NetNS)
+	require.Equal(t, "sb-3", *reused.SandboxID)
 
 	committed = store.GetCommittedResources(context.Background())
 	require.Equal(t, cpu1000, committed.Cpu().MilliValue())
 	require.Equal(t, mem512M+mem256M, committed.Memory().Value())
+	for _, id := range []string{"sb-1", "sb-3"} {
+		_, err = store.ReleaseSlot(id)
+		require.NoError(t, err)
+	}
+	final, err := os.ReadFile(statePath)
+	require.NoError(t, err)
+	require.JSONEq(t, string(raw), string(final))
+}
+
+func TestCreateSandboxNetworkRollback(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sandbox-net-state.json")
+	initial := `{"slots":[{"slot":0,"netns":"netns-0","veth_name":"missing-interface-name","veth_ip":"172.20.0.10","vm_port":"","sandbox_id":null,"vm_ip":null,"mac":"02:42:ac:14:00:0a","status":"free","created_at":"","updated_at":"","last_heartbeat":""}]}`
+	require.NoError(t, os.WriteFile(path, []byte(initial), 0o664))
+	store := NewNetStateStore(path)
+	store.SetAllocatable(1000, 1<<30, true)
+	r := NewContainerdRuntime(RuntimeConfig{DANConfDir: dir}, store)
+	_, err := r.CreateSandbox(context.Background(), CreateSandboxRequest{SandboxID: "test-rollback"})
+	require.ErrorContains(t, err, "look up host veth")
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.JSONEq(t, initial, string(data))
+	require.Equal(t, zeroResourceList(), store.GetCommittedResources(context.Background()))
+	require.NoFileExists(t, filepath.Join(dir, "test-rollback.json"))
 }
 
 func TestExtractNodeIP(t *testing.T) {
